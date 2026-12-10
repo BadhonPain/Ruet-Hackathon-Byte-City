@@ -269,7 +269,128 @@ test('HTTP: unparseable RULES_UPDATE returns 422 and keeps the previous ruleset'
   }
 })
 
-test('HTTP: reason_codes are deduplicated in order without changing decision precedence', async () => {
+test('HTTP: strictest decision wins and reasons come only from winning-decision rules', async () => {
+  const port = await getFreePort()
+  const base = `http://127.0.0.1:${port}`
+  const child = spawn(process.execPath, ['index.js'], {
+    cwd: ROOT,
+    env: { ...process.env, PORT: String(port), SKIP_SERVER: '0' },
+    stdio: ['ignore', 'ignore', 'pipe']
+  })
+  let stderr = ''
+  child.stderr.on('data', (chunk) => { stderr += chunk })
+
+  const post = async (event) => {
+    const response = await fetch(`${base}/decide`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(event)
+    })
+    return { status: response.status, body: await response.json() }
+  }
+
+  const declineRule = (id, priority, reason = 'mule activity') => ({
+    id,
+    priority,
+    enabled: true,
+    text: `If the amount is at least 1000 Taka, decline it as ${reason}, and keep checking the rest.`
+  })
+  const holdRule = (id, priority) => ({
+    id,
+    priority,
+    enabled: true,
+    text: 'If the amount is at least 1000 Taka, hold it as an account takeover, and keep checking the rest.'
+  })
+  const approveRule = (id, priority) => ({
+    id,
+    priority,
+    enabled: true,
+    text: 'If the amount is at least 1000 Taka, approve it with no fraud reason, and keep checking the rest.'
+  })
+  const ruleset = (version, rules) => ({
+    version,
+    default: { decision: 'APPROVE', reason: 'NONE' },
+    rules
+  })
+
+  try {
+    await waitForHealth(base)
+
+    // DECLINE > HOLD, even when HOLD is evaluated first.
+    let start = await post(startEvent('S-PREC-HD', 1, ruleset('R-HD', [
+      holdRule('R-HOLD', 10),
+      declineRule('R-DECLINE', 20)
+    ])))
+    assert.equal(start.status, 200, stderr)
+    let decided = await post(transferEvent('S-PREC-HD', 2, 60000))
+    assert.equal(decided.status, 200, stderr)
+    assert.equal(decided.body.decision, 'DECLINE')
+    assert.deepEqual(decided.body.matched_rules, ['R-HOLD', 'R-DECLINE'])
+    assert.deepEqual(decided.body.reason_codes, ['MULE_ACTIVITY'])
+
+    // DECLINE > APPROVE, even when APPROVE is evaluated first.
+    start = await post(startEvent('S-PREC-AD', 1, ruleset('R-AD', [
+      approveRule('R-APPROVE', 10),
+      declineRule('R-DECLINE', 20, 'card testing')
+    ])))
+    assert.equal(start.status, 200, stderr)
+    decided = await post(transferEvent('S-PREC-AD', 2, 60000))
+    assert.equal(decided.status, 200, stderr)
+    assert.equal(decided.body.decision, 'DECLINE')
+    assert.deepEqual(decided.body.matched_rules, ['R-APPROVE', 'R-DECLINE'])
+    assert.deepEqual(decided.body.reason_codes, ['CARD_TESTING'])
+
+    // HOLD > APPROVE, even when APPROVE is evaluated first.
+    start = await post(startEvent('S-PREC-AH', 1, ruleset('R-AH', [
+      approveRule('R-APPROVE', 10),
+      holdRule('R-HOLD', 20)
+    ])))
+    assert.equal(start.status, 200, stderr)
+    decided = await post(transferEvent('S-PREC-AH', 2, 60000))
+    assert.equal(decided.status, 200, stderr)
+    assert.equal(decided.body.decision, 'HOLD')
+    assert.deepEqual(decided.body.matched_rules, ['R-APPROVE', 'R-HOLD'])
+    assert.deepEqual(decided.body.reason_codes, ['ACCOUNT_TAKEOVER'])
+
+    // All three decisions, with the strictest evaluated first and again later.
+    // Lower-decision reasons are filtered out; both DECLINE reasons are kept in
+    // evaluation order.
+    start = await post(startEvent('S-PREC-ALL', 1, ruleset('R-ALL', [
+      declineRule('R-DECLINE-1', 10, 'mule activity'),
+      holdRule('R-HOLD', 20),
+      approveRule('R-APPROVE', 30),
+      declineRule('R-DECLINE-2', 40, 'card testing')
+    ])))
+    assert.equal(start.status, 200, stderr)
+    decided = await post(transferEvent('S-PREC-ALL', 2, 60000))
+    assert.equal(decided.status, 200, stderr)
+    assert.equal(decided.body.decision, 'DECLINE')
+    assert.deepEqual(decided.body.matched_rules, ['R-DECLINE-1', 'R-HOLD', 'R-APPROVE', 'R-DECLINE-2'])
+    assert.deepEqual(decided.body.reason_codes, ['MULE_ACTIVITY', 'CARD_TESTING'])
+
+    // A matching stop rule still halts evaluation, so the later DECLINE is never
+    // evaluated and the earlier HOLD is the strictest evaluated decision.
+    start = await post(startEvent('S-STOP', 1, ruleset('R-STOP', [
+      {
+        id: 'R-HOLD-STOP',
+        priority: 10,
+        enabled: true,
+        text: 'If the amount is at least 1000 Taka, hold it as an account takeover, and don\'t check any further rules.'
+      },
+      declineRule('R-DECLINE-LATER', 20)
+    ])))
+    assert.equal(start.status, 200, stderr)
+    decided = await post(transferEvent('S-STOP', 2, 60000))
+    assert.equal(decided.status, 200, stderr)
+    assert.equal(decided.body.decision, 'HOLD')
+    assert.deepEqual(decided.body.matched_rules, ['R-HOLD-STOP'])
+    assert.deepEqual(decided.body.reason_codes, ['ACCOUNT_TAKEOVER'])
+  } finally {
+    child.kill()
+  }
+})
+
+test('HTTP: duplicate delivery ignores received_at and does not change state', async () => {
   const port = await getFreePort()
   const base = `http://127.0.0.1:${port}`
   const child = spawn(process.execPath, ['index.js'], {
@@ -292,73 +413,42 @@ test('HTTP: reason_codes are deduplicated in order without changing decision pre
   try {
     await waitForHealth(base)
 
-    // Three matches: DECLINE, HOLD, DECLINE. The two DECLINE reasons are equal,
-    // so reason_codes must contain one copy in first-seen order while NONE from
-    // the HOLD rule is retained. Decision precedence stays as before: last match.
-    const multiRules = {
-      version: 'R-MULTI',
+    const rules = {
+      version: 'R-DUP',
       default: { decision: 'APPROVE', reason: 'NONE' },
-      rules: [
-        {
-          id: 'R-DECLINE-1',
-          priority: 10,
-          enabled: true,
-          text: 'If the amount is at least 50000 Taka, decline it as mule activity, and keep checking the rest.'
-        },
-        {
-          id: 'R-HOLD',
-          priority: 20,
-          enabled: true,
-          text: 'If the amount is at least 1000 Taka, hold it with no fraud reason, and keep checking the rest.'
-        },
-        {
-          id: 'R-DECLINE-2',
-          priority: 30,
-          enabled: true,
-          text: 'If the amount is at least 50000 Taka, decline it as mule activity, and keep checking the rest.'
-        }
-      ]
+      rules: [{
+        id: 'R-HOLD',
+        priority: 10,
+        enabled: true,
+        text: 'If the amount is at least 1000 Taka, hold it as an account takeover, and keep checking the rest.'
+      }]
     }
-
-    const start = await post(startEvent('S-MULTI-REASONS', 1, multiRules))
+    const start = await post(startEvent('S-DUP', 1, rules))
     assert.equal(start.status, 200, stderr)
 
-    const decided = await post(transferEvent('S-MULTI-REASONS', 2, 60000))
-    assert.equal(decided.status, 200, stderr)
-    assert.equal(decided.body.decision, 'DECLINE')
-    assert.deepEqual(decided.body.matched_rules, ['R-DECLINE-1', 'R-HOLD', 'R-DECLINE-2'])
-    assert.deepEqual(decided.body.reason_codes, ['MULE_ACTIVITY', 'NONE'])
-    assert.deepEqual(decided.body.actions, [])
+    const original = transferEvent('S-DUP', 2, 10000)
+    const first = await post(original)
+    assert.equal(first.status, 200, stderr)
+    assert.equal(first.body.decision, 'HOLD')
+    assert.equal(first.body.balance_after, 90000)
 
-    // Lock in the existing precedence choice: a later APPROVE match replaces an
-    // earlier DECLINE match. This is deliberately not changed without a ruling.
-    const lastWinsRules = {
-      version: 'R-LAST',
-      default: { decision: 'APPROVE', reason: 'NONE' },
-      rules: [
-        {
-          id: 'R-DECLINE',
-          priority: 10,
-          enabled: true,
-          text: 'If the amount is at least 50000 Taka, decline it as mule activity, and keep checking the rest.'
-        },
-        {
-          id: 'R-APPROVE',
-          priority: 20,
-          enabled: true,
-          text: 'If the amount is at least 50000 Taka, approve it with no fraud reason, and keep checking the rest.'
-        }
-      ]
-    }
+    // Same session_id, seq and payload, only received_at differs.
+    const duplicate = { ...original, received_at: T(25) }
+    const replayed = await post(duplicate)
+    assert.equal(replayed.status, 200, stderr)
+    assert.deepEqual(replayed.body, first.body)
 
-    const start2 = await post(startEvent('S-MULTI-LAST', 1, lastWinsRules))
-    assert.equal(start2.status, 200, stderr)
+    // A real payload change still mismatches.
+    const changed = { ...original, amount: 11000, received_at: T(30) }
+    const mismatch = await post(changed)
+    assert.equal(mismatch.status, 409, stderr)
+    assert.deepEqual(mismatch.body, { error: 'PAYLOAD_MISMATCH' })
 
-    const decided2 = await post(transferEvent('S-MULTI-LAST', 2, 60000))
-    assert.equal(decided2.status, 200, stderr)
-    assert.equal(decided2.body.decision, 'APPROVE')
-    assert.deepEqual(decided2.body.matched_rules, ['R-DECLINE', 'R-APPROVE'])
-    assert.deepEqual(decided2.body.reason_codes, ['MULE_ACTIVITY', 'NONE'])
+    // Only one reservation was made: 100000 - 10000 - 1000.
+    const next = await post(transferEvent('S-DUP', 3, 1000))
+    assert.equal(next.status, 200, stderr)
+    assert.equal(next.body.decision, 'HOLD')
+    assert.equal(next.body.balance_after, 89000)
   } finally {
     child.kill()
   }

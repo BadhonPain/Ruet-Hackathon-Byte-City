@@ -30,6 +30,7 @@ const RAILS = new Set(['NPSB', 'BEFTN', 'RTGS', 'INTERNAL'])
 const ENTRY_MODES = new Set(['ONLINE', 'POS'])
 const VERDICTS = new Set(['FRAUD', 'LEGIT'])
 const DECISIONS = new Set(['APPROVE', 'HOLD', 'DECLINE'])
+const DECISION_SEVERITY = { APPROVE: 0, HOLD: 1, DECLINE: 2 }
 const REASONS = new Set([
   'ACCOUNT_TAKEOVER', 'MULE_ACTIVITY', 'SOCIAL_ENGINEERING_SCAM',
   'CARD_TESTING', 'DORMANT_REACTIVATION', 'NONE'
@@ -78,6 +79,16 @@ function deepEqual(a, b) {
     return true
   }
   return false
+}
+
+function payloadWithoutReceivedAt(body) {
+  const copy = { ...body }
+  delete copy.received_at
+  return copy
+}
+
+function sameDeliveryPayload(a, b) {
+  return deepEqual(payloadWithoutReceivedAt(a), payloadWithoutReceivedAt(b))
 }
 
 function parseBangladeshTimestamp(value) {
@@ -2095,18 +2106,6 @@ function createSession(event) {
   }
 }
 
-function uniqueInOrder(values) {
-  const seen = new Set()
-  const result = []
-  for (const value of values) {
-    if (!seen.has(value)) {
-      seen.add(value)
-      result.push(value)
-    }
-  }
-  return result
-}
-
 function buildExplanation(decision, reasons, matchedRules, facts, suffix = '') {
   const reasonText = reasons.length ? reasons.join(', ') : 'NONE'
   const ruleText = matchedRules.length ? ` by ${matchedRules.join(', ')}` : ''
@@ -2169,9 +2168,8 @@ function processMoneyOut(session, event, tsMs) {
   }
 
   const getFact = createFactReader(session, event, tsMs)
-  const matchedRules = []
-  const reasons = []
-  let decision = null
+  const matched = []
+  let winningDecision = null
   let freezeMatched = false
 
   if (session.ruleset) {
@@ -2179,20 +2177,31 @@ function processMoneyOut(session, event, tsMs) {
       if (!rule.enabled) continue
       if (!evaluateCondition(rule.when, getFact)) continue
 
-      matchedRules.push(rule.id)
-      reasons.push(rule.then.reason)
-      decision = rule.then.decision
+      matched.push({ id: rule.id, decision: rule.then.decision, reason: rule.then.reason })
+      if (winningDecision === null ||
+          DECISION_SEVERITY[rule.then.decision] > DECISION_SEVERITY[winningDecision]) {
+        winningDecision = rule.then.decision
+      }
       if (rule.then.decision === 'DECLINE' && rule.then.freeze) freezeMatched = true
       if (rule.stop) break
     }
+  }
 
-    if (matchedRules.length === 0) {
-      decision = session.ruleset.default.decision
-      reasons.push(session.ruleset.default.reason)
-    }
+  const matchedRules = matched.map((entry) => entry.id)
+  let decision
+  let reasons
+
+  if (session.ruleset && matched.length > 0) {
+    decision = winningDecision
+    reasons = matched
+      .filter((entry) => entry.decision === winningDecision)
+      .map((entry) => entry.reason)
+  } else if (session.ruleset) {
+    decision = session.ruleset.default.decision
+    reasons = [session.ruleset.default.reason]
   } else {
     decision = session.fallbackDefault.decision
-    reasons.push(session.fallbackDefault.reason)
+    reasons = [session.fallbackDefault.reason]
   }
 
   if (!DECISIONS.has(decision)) decision = 'APPROVE'
@@ -2239,18 +2248,16 @@ function processMoneyOut(session, event, tsMs) {
     })
   }
 
-  const reasonCodes = uniqueInOrder(reasons)
-
   return {
     status: 200,
     body: {
       decision,
-      reason_codes: reasonCodes,
+      reason_codes: reasons,
       matched_rules: matchedRules,
       actions,
       balance_after: account.available,
       facts,
-      explanation: buildExplanation(decision, reasonCodes, matchedRules, facts)
+      explanation: buildExplanation(decision, reasons, matchedRules, facts)
     }
   }
 }
@@ -2443,7 +2450,7 @@ async function handleIncoming(body) {
   if (session) {
     const processed = session.processed.get(seq)
     if (processed) {
-      if (deepEqual(body, processed.payload)) {
+      if (sameDeliveryPayload(body, processed.payload)) {
         return { status: processed.status, body: processed.body }
       }
       return { status: 409, body: errorBody('PAYLOAD_MISMATCH') }
@@ -2451,7 +2458,7 @@ async function handleIncoming(body) {
 
     const pending = session.pending.get(seq)
     if (pending) {
-      if (!deepEqual(body, pending.payload)) {
+      if (!sameDeliveryPayload(body, pending.payload)) {
         return { status: 409, body: errorBody('PAYLOAD_MISMATCH') }
       }
       return new Promise((resolve) => pending.waiters.push(resolve))

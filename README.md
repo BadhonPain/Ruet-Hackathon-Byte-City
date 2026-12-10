@@ -66,19 +66,21 @@ starter template are unused and must never be exposed.
 
 ## Ambiguities and limitations
 
-- **Unresolved ambiguity: precedence among several non-stop matching rules.**
-  The official documents do not state whether the first match, the last match, or
-  the most severe match decides. The current engine preserves its existing
-  behavior (priority/id evaluation order; the last matched rule replaces the
-  decision) pending an explicit organizer ruling. Decision precedence is kept
-  separate from `reason_codes` aggregation. A matching `stop` rule still halts
-  evaluation, and any matched DECLINE rule with `freeze` still freezes when the
-  final decision is DECLINE.
-- `reason_codes` contains the reasons of all matched rules in evaluation order,
-  deduplicated by first occurrence; `NONE` is retained when it came from a
-  matched rule. With no matches it is the default rule's reason. System pipeline
-  responses use the documented single code (`ACCOUNT_FROZEN`,
-  `INSUFFICIENT_FUNDS`, `HOLD_CAPACITY_EXCEEDED`, `NONE`).
+- **Decision precedence (official clarification):** when several enabled rules
+  match, the strictest decision wins: `DECLINE > HOLD > APPROVE`. Evaluation
+  remains in priority/id order. A matching `stop` rule still halts evaluation, so
+  later rules are not considered. Any matched DECLINE rule with `freeze` freezes
+  the account when the final decision is DECLINE.
+- `reason_codes` contains only the reasons of matched rules whose decision equals
+  the winning decision, in evaluation order. One reason is kept per matched
+  winning-decision rule; duplicates are retained because neither the problem
+  statement nor the official clarification authorizes deduplication. Reasons
+  from lower decisions are excluded. With no matches it is the default rule's
+  reason. System pipeline responses use the documented single code
+  (`ACCOUNT_FROZEN`, `INSUFFICIENT_FUNDS`, `HOLD_CAPACITY_EXCEEDED`, `NONE`).
+- Duplicate delivery identity is `session_id` + `seq` + payload with
+  `received_at` ignored. A re-delivery that differs only in `received_at`
+  returns the originally stored response and has no additional money effect.
 - Rule text is natural English, so coverage depends on the phrasing conventions
   in the Rule Language document. Text that cannot be turned into a condition and
   outcome now fails compilation with `422 COMPILATION_FAILED`. A rule that
@@ -93,9 +95,10 @@ starter template are unused and must never be exposed.
 - `node --check index.js` passes.
 - Parser battery: 82/82 keyword/field cases and 7/7 structural cases.
 - API/validation/ledger suite: 60/60.
-- Rule-compiler suite: 9/9 (valid text, undefined-keyword text, unparseable text,
-  HTTP `422 COMPILATION_FAILED` on `SESSION_START` and `RULES_UPDATE`, and
-  deduplicated `reason_codes` with unchanged decision precedence).
+- Rule/engine suite: 10/10 (valid text, undefined-keyword text, unparseable text,
+  HTTP `422 COMPILATION_FAILED`, all three decision-precedence pairs, mixed
+  decisions, reason filtering, `stop`, and duplicate deliveries with different
+  `received_at`).
 - Night 0 replay: all 7 deliveries match the official expected responses.
 - Feature-value and card-keyed-missing checks pass.
 - `GET /health` returns `200 {"status":"ok"}`.
