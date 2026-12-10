@@ -1357,14 +1357,42 @@ function identifyFact(rawClause) {
   return null
 }
 
+class RuleCompilationError extends Error {
+  constructor(message) {
+    super(message)
+    this.name = 'RuleCompilationError'
+  }
+}
+
+// The keyword table allows a rule to mention something it does not define
+// (Rule Language 1.6, item 5). Such a rule is still valid: the unknown fact is
+// simply missing. Only accept that reading when the clause has an explicit
+// comparable value; otherwise the English itself could not be parsed.
+function looksLikeUnknownFactComparison(clause) {
+  const c = maskDoubleQuoted(clause).toLowerCase()
+  if (extractQuotedStrings(clause).length > 0) return true
+  if (/\b(?:true|false|null|missing|absent|present)\b/.test(c)) return true
+  if (/-?\d/.test(c)) return true
+  if (/\b(?:one|none) of\b|\b(?:any|all) of\b/.test(c)) return true
+  if (/\b(?:contains?|includes?)\b/.test(c)) return true
+  return false
+}
+
 function matchLeaf(rawClause) {
   const clause = stripLeadingFillers(rawClause)
     .replace(/\b(?:is true|holds|is the case)\s*$/i, '')
     .trim()
-  if (!clause) return { fact: '__undefined__', op: 'eq', value: true }
+  if (!clause) throw new RuleCompilationError('Empty rule condition')
 
   const fact = identifyFact(clause)
-  if (!fact) return { fact: '__undefined__', op: 'eq', value: true }
+  if (!fact) {
+    if (looksLikeUnknownFactComparison(clause)) {
+      // Deliberate undefined keyword: evaluated as a missing fact (always false
+      // for a bare comparison, per Rule Language 1.4 and 1.6).
+      return { fact: '__unknown_fact__', op: 'eq', value: true }
+    }
+    throw new RuleCompilationError(`Cannot parse condition: ${rawClause}`)
+  }
 
   const original = clause
   const masked = maskDoubleQuoted(clause)
@@ -1374,7 +1402,7 @@ function matchLeaf(rawClause) {
       fact === 'event.customer.age_band' || fact === 'event.entry_mode' || fact === 'event.verdict') {
     const comp = extractEnumComparison(fact, clause, original)
     if (comp) return { fact, ...comp }
-    return { fact: '__undefined__', op: 'eq', value: true }
+    throw new RuleCompilationError(`Cannot parse comparison for ${fact}: ${rawClause}`)
   }
 
   if (fact === 'counterparty.is_new' || fact === 'counterparty.confirmed_fraud' ||
@@ -1383,7 +1411,7 @@ function matchLeaf(rawClause) {
     if (comp) return { fact, ...comp }
     const numeric = extractNumericComparison(clause, fact)
     if (numeric) return { fact, ...numeric }
-    return { fact: '__undefined__', op: 'eq', value: true }
+    throw new RuleCompilationError(`Cannot parse comparison for ${fact}: ${rawClause}`)
   }
 
   if (fact.startsWith('event.customer.') || fact === 'account.balance' || fact === 'txn.hour' ||
@@ -1393,12 +1421,12 @@ function matchLeaf(rawClause) {
         fact !== 'f.last_reset_method' && fact !== 'f.new_device') {
       const comp = extractNumericComparison(clause, fact)
       if (comp) return { fact, ...comp }
-      return { fact: '__undefined__', op: 'eq', value: true }
+      throw new RuleCompilationError(`Cannot parse comparison for ${fact}: ${rawClause}`)
     }
     if (fact === 'f.last_memo' || fact === 'f.last_out_memo' || fact === 'f.last_reset_method' || fact === 'f.new_device') {
       const comp = extractTextComparison(fact, clause, original)
       if (comp) return { fact, ...comp }
-      return { fact: '__undefined__', op: 'eq', value: true }
+      throw new RuleCompilationError(`Cannot parse comparison for ${fact}: ${rawClause}`)
     }
   }
 
@@ -1414,19 +1442,19 @@ function matchLeaf(rawClause) {
       fact === 'event.beneficiary.name') {
     const comp = extractTextComparison(fact, clause, original)
     if (comp) return { fact, ...comp }
-    return { fact: '__undefined__', op: 'eq', value: true }
+    throw new RuleCompilationError(`Cannot parse comparison for ${fact}: ${rawClause}`)
   }
 
   if (fact === 'event.ref_seq') {
     const comp = extractNumericComparison(clause, fact)
     if (comp) return { fact, ...comp }
-    return { fact: '__undefined__', op: 'eq', value: true }
+    throw new RuleCompilationError(`Cannot parse comparison for ${fact}: ${rawClause}`)
   }
 
   // Remaining numeric event fields.
   const numeric = extractNumericComparison(clause, fact)
   if (numeric) return { fact, ...numeric }
-  return { fact: '__undefined__', op: 'eq', value: true }
+  throw new RuleCompilationError(`Cannot parse comparison for ${fact}: ${rawClause}`)
 }
 
 function parseCondition(raw) {
@@ -1476,8 +1504,13 @@ function parseCondition(raw) {
     return { all: conjunctionParts.map(parseCondition) }
   }
 
-  const wholeLeaf = matchLeaf(restoreListPhrases(protectedText, protectedInfo.store))
-  if (wholeLeaf && wholeLeaf.fact !== '__undefined__') return wholeLeaf
+  let wholeLeaf = null
+  try {
+    wholeLeaf = matchLeaf(restoreListPhrases(protectedText, protectedInfo.store))
+  } catch (err) {
+    if (!(err instanceof RuleCompilationError)) throw err
+  }
+  if (wholeLeaf) return wholeLeaf
 
   const orParts = splitTopLevel(protectedText, { commas: false, and: false, or: true })
     .map((p) => restoreListPhrases(p, protectedInfo.store))
@@ -1486,7 +1519,7 @@ function parseCondition(raw) {
     return { any: orParts.map(parseCondition) }
   }
 
-  return wholeLeaf || { fact: '__undefined__', op: 'eq', value: true }
+  throw new RuleCompilationError(`Cannot parse condition: ${raw}`)
 }
 
 function collectFacts(condition, output = new Set()) {
@@ -1506,22 +1539,21 @@ function compileRule(rule) {
   const cleaned = cleanStopPhrases(rule.text)
   const outcome = extractOutcome(cleaned)
 
-  let compiled = {
+  if (!outcome || !outcome.decision) {
+    throw new RuleCompilationError(`Cannot parse rule outcome: ${rule.text}`)
+  }
+
+  const compiled = {
     id: rule.id,
     priority: rule.priority,
     enabled: rule.enabled,
-    when: { fact: '__undefined__', op: 'eq', value: true },
-    then: { decision: 'APPROVE', reason: 'NONE', freeze: false },
-    stop
-  }
-
-  if (outcome && outcome.decision) {
-    compiled.when = parseCondition(outcome.condition)
-    compiled.then = {
+    when: parseCondition(outcome.condition),
+    then: {
       decision: outcome.decision,
       reason: parseReason(outcome.outcome),
       freeze: /freez(?:e|es|ing) the account/i.test(maskDoubleQuoted(cleaned))
-    }
+    },
+    stop
   }
 
   compiled.facts = collectFacts(compiled.when)
@@ -1568,7 +1600,7 @@ function evaluateCondition(condition, getFact) {
   if (Array.isArray(condition.any)) return condition.any.some((c) => evaluateCondition(c, getFact))
   if (condition.not) return !evaluateCondition(condition.not, getFact)
 
-  if (!condition.fact || condition.fact === '__undefined__') return false
+  if (!condition.fact || condition.fact === '__undefined__' || condition.fact === '__unknown_fact__') return false
 
   const factValue = getFact(condition.fact)
   const op = condition.op
@@ -2063,6 +2095,18 @@ function createSession(event) {
   }
 }
 
+function uniqueInOrder(values) {
+  const seen = new Set()
+  const result = []
+  for (const value of values) {
+    if (!seen.has(value)) {
+      seen.add(value)
+      result.push(value)
+    }
+  }
+  return result
+}
+
 function buildExplanation(decision, reasons, matchedRules, facts, suffix = '') {
   const reasonText = reasons.length ? reasons.join(', ') : 'NONE'
   const ruleText = matchedRules.length ? ` by ${matchedRules.join(', ')}` : ''
@@ -2195,16 +2239,18 @@ function processMoneyOut(session, event, tsMs) {
     })
   }
 
+  const reasonCodes = uniqueInOrder(reasons)
+
   return {
     status: 200,
     body: {
       decision,
-      reason_codes: reasons,
+      reason_codes: reasonCodes,
       matched_rules: matchedRules,
       actions,
       balance_after: account.available,
       facts,
-      explanation: buildExplanation(decision, reasons, matchedRules, facts)
+      explanation: buildExplanation(decision, reasonCodes, matchedRules, facts)
     }
   }
 }
@@ -2480,6 +2526,7 @@ async function startServer() {
 if (process.env.SKIP_SERVER !== '1') startServer()
 
 export {
+  RuleCompilationError,
   compileRule,
   compileRuleset,
   parseCondition,

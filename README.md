@@ -66,17 +66,24 @@ starter template are unused and must never be exposed.
 
 ## Ambiguities and limitations
 
-- Where the official documents do not define how several matching rules combine,
-  the engine evaluates in priority/id order and lets each later match replace the
-  decision and reason; any matched DECLINE rule with `freeze` makes the final
-  freeze true. A matching `stop` rule halts evaluation.
-- `reason_codes` lists one reason per matched rule in evaluation order; with no
-  matches it is the default rule's reason. System pipeline responses use the
-  documented single code (`ACCOUNT_FROZEN`, `INSUFFICIENT_FUNDS`,
-  `HOLD_CAPACITY_EXCEEDED`, `NONE`).
+- **Unresolved ambiguity: precedence among several non-stop matching rules.**
+  The official documents do not state whether the first match, the last match, or
+  the most severe match decides. The current engine preserves its existing
+  behavior (priority/id evaluation order; the last matched rule replaces the
+  decision) pending an explicit organizer ruling. Decision precedence is kept
+  separate from `reason_codes` aggregation. A matching `stop` rule still halts
+  evaluation, and any matched DECLINE rule with `freeze` still freezes when the
+  final decision is DECLINE.
+- `reason_codes` contains the reasons of all matched rules in evaluation order,
+  deduplicated by first occurrence; `NONE` is retained when it came from a
+  matched rule. With no matches it is the default rule's reason. System pipeline
+  responses use the documented single code (`ACCOUNT_FROZEN`,
+  `INSUFFICIENT_FUNDS`, `HOLD_CAPACITY_EXCEEDED`, `NONE`).
 - Rule text is natural English, so coverage depends on the phrasing conventions
-  in the Rule Language document. Wording outside those conventions may compile
-  to a conservatively false condition rather than `422`.
+  in the Rule Language document. Text that cannot be turned into a condition and
+  outcome now fails compilation with `422 COMPILATION_FAILED`. A rule that
+  deliberately names an undefined keyword with an explicit value is still valid
+  and reads that keyword as a missing fact, as the Rule Language requires.
 - A verdict whose `ref_seq` is still in the future is accepted with no effect,
   per Problem Statement §10.4.
 - State is in-memory and is not shared across processes or restarts.
@@ -86,6 +93,9 @@ starter template are unused and must never be exposed.
 - `node --check index.js` passes.
 - Parser battery: 82/82 keyword/field cases and 7/7 structural cases.
 - API/validation/ledger suite: 60/60.
+- Rule-compiler suite: 9/9 (valid text, undefined-keyword text, unparseable text,
+  HTTP `422 COMPILATION_FAILED` on `SESSION_START` and `RULES_UPDATE`, and
+  deduplicated `reason_codes` with unchanged decision precedence).
 - Night 0 replay: all 7 deliveries match the official expected responses.
 - Feature-value and card-keyed-missing checks pass.
 - `GET /health` returns `200 {"status":"ok"}`.

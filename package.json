@@ -5,7 +5,8 @@
   "type": "module",
   "main": "index.js",
   "scripts": {
-    "start": "node index.js"
+    "start": "node index.js",
+    "test": "node --test tests/rule-compiler.test.mjs"
   },
   "dependencies": {
     "cors": "^2.8.6",
